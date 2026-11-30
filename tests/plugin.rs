@@ -97,7 +97,8 @@ fn secrets_and_missing_values_are_listed_never_written() {
         { "name": "PLUGIN_ROOT", "value": "/x" }
     ] }))] }));
     let p = generate(&s, None, Pin::Exact).unwrap();
-    assert_eq!(entry(&p)["env"], json!({ "DEMO_MODE": "fast" }));
+    // DEMO_MODE's default is what the server does without it: not written.
+    assert_eq!(entry(&p).get("env"), None);
     assert_eq!(
         p.needs,
         vec!["env DEMO_KEY: API key (secret)", "env DEMO_HOST"]
@@ -115,6 +116,7 @@ fn arguments_keep_their_place() {
         "runtimeArguments": [{ "type": "named", "name": "--quiet", "value": "true" }],
         "packageArguments": [
             { "type": "named", "name": "--port", "default": "8080" },
+            { "type": "named", "name": "--host", "default": "127.0.0.1", "isRequired": true },
             { "type": "positional", "valueHint": "workspace", "isRequired": true },
             { "type": "positional", "value": "serve" }
         ]
@@ -127,8 +129,8 @@ fn arguments_keep_their_place() {
             "--quiet",
             "true",
             "@example/demo@1.2.0",
-            "--port",
-            "8080",
+            "--host",
+            "127.0.0.1",
             "serve"
         ])
     );
@@ -442,5 +444,217 @@ fn usage_errors_exit_2_and_fetch_errors_exit_3() {
         Some(3),
         "{}",
         String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+// ---- v0.9.0 review fixes (two independent reviews, 2026-11-30) ----
+
+#[test]
+fn generic_names_get_the_publisher() {
+    assert_eq!(
+        plugin_name("com.example-notes/mcp").unwrap(),
+        "example-notes-mcp"
+    );
+    assert_eq!(
+        plugin_name("io.github.someone/mcp-server").unwrap(),
+        "someone-mcp-server"
+    );
+    assert_eq!(
+        plugin_name("io.example/tools/server").unwrap(),
+        "tools-server"
+    );
+    // A distinctive last segment is kept as it was.
+    assert_eq!(plugin_name("io.example/demo-mcp").unwrap(), "demo-mcp");
+    // Two publishers' `mcp` no longer collide.
+    assert_ne!(
+        plugin_name("com.example-a/mcp").unwrap(),
+        plugin_name("com.example-b/mcp").unwrap()
+    );
+}
+
+#[test]
+fn boolean_flags_are_a_flag_or_nothing() {
+    let s = server(json!({ "packages": [npm(json!({ "packageArguments": [
+        { "type": "positional", "value": "mcp" },
+        { "type": "named", "name": "--allow-write", "format": "boolean", "default": "false" },
+        { "type": "named", "name": "--read-only", "format": "boolean", "value": "true" },
+        { "type": "named", "name": "--telemetry", "format": "boolean", "value": "false" }
+    ] }))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!(["-y", "@example/demo@1.2.0", "mcp", "--read-only"])
+    );
+}
+
+#[test]
+fn runtime_arguments_that_take_the_package_place_are_refused() {
+    // A positional runtime argument: npx would start `serve`, not the package.
+    let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+        { "type": "positional", "value": "serve" }
+    ] }))] }));
+    let e = generate(&s, None, Pin::Exact).unwrap_err();
+    assert!(e.contains("positional `serve`"), "{e}");
+
+    // `uvx --from`: uvx would take the spec as the command.
+    let s = server(
+        json!({ "packages": [{ "registryType": "pypi", "identifier": "demo-value",
+        "version": "0.2.7", "transport": { "type": "stdio" },
+        "runtimeArguments": [{ "type": "named", "name": "--from", "value": "demo-value[mcp]" }] }] }),
+    );
+    let e = generate(&s, None, Pin::Exact).unwrap_err();
+    assert!(e.contains("uses `--from`"), "{e}");
+
+    // A runtime `-y` isn't written twice.
+    let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+        { "type": "named", "name": "-y", "format": "boolean", "value": "true" }
+    ] }))] }));
+    assert_eq!(
+        entry(&generate(&s, None, Pin::Exact).unwrap())["args"],
+        json!(["-y", "@example/demo@1.2.0"])
+    );
+
+    // No identifier: refused, never `npx -y @latest`.
+    let s = server(
+        json!({ "packages": [{ "registryType": "npm", "transport": { "type": "stdio" } }] }),
+    );
+    let e = generate(&s, None, Pin::Latest).unwrap_err();
+    assert!(e.contains("no identifier"), "{e}");
+}
+
+#[test]
+fn remote_urls_and_headers_follow_7_2_1() {
+    for (url, why) in [
+        ("http://127.evil.example/mcp", "not HTTPS"),
+        ("https://user:pw@mcp.example.com/mcp", "user information"),
+        ("https://mcp.example.com/mcp#frag", "fragment"),
+    ] {
+        let s = server(json!({ "remotes": [{ "type": "streamable-http", "url": url }] }));
+        let e = generate(&s, None, Pin::Exact).unwrap_err();
+        assert!(e.contains(why), "{url}: {e}");
+    }
+    for url in [
+        "http://127.0.0.1:8787/mcp",
+        "http://[::1]:8080/mcp",
+        "http://localhost/mcp",
+    ] {
+        let s = server(json!({ "remotes": [{ "type": "streamable-http", "url": url }] }));
+        assert!(generate(&s, None, Pin::Exact).is_ok(), "{url}");
+    }
+
+    let with = |headers: Value| {
+        server(
+            json!({ "remotes": [{ "type": "streamable-http", "url": "https://mcp.example.com/mcp", "headers": headers }] }),
+        )
+    };
+    for (headers, why) in [
+        (
+            json!([{ "name": "X-A", "value": "1" }, { "name": "x-a", "value": "2" }]),
+            "listed twice",
+        ),
+        (
+            json!([{ "name": "X A", "value": "1" }]),
+            "not a valid HTTP header name",
+        ),
+        (
+            json!([{ "name": "X-A", "value": "1\r\nX-B: 2" }]),
+            "control character",
+        ),
+    ] {
+        let e = generate(&with(headers), None, Pin::Exact).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    // A fixed credential is never written, even when the registry doesn't flag it secret.
+    let p = generate(
+        &with(json!([{ "name": "Authorization", "value": "Bearer abc.def" }, { "name": "X-Client", "value": "plugin" }])),
+        None,
+        Pin::Exact,
+    )
+    .unwrap();
+    assert_eq!(entry(&p)["headers"], json!({ "X-Client": "plugin" }));
+    assert!(p.needs[0].contains("a credential"), "{:?}", p.needs);
+}
+
+#[test]
+fn check_finds_the_package_after_runtime_arguments() {
+    // uvx --python 3.12 pkg==1.6.3: `3.12` must never be read as the package.
+    let pypi = |v: &str| {
+        server(
+            json!({ "packages": [{ "registryType": "pypi", "identifier": "demo-body", "version": v,
+            "transport": { "type": "stdio" },
+            "runtimeArguments": [{ "type": "named", "name": "--python", "value": "3.12" }] }] }),
+        )
+    };
+    let p = generate(&pypi("1.6.3"), None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!(["--python", "3.12", "demo-body==1.6.3"])
+    );
+    assert!(check(&pypi("1.6.3"), &p.manifest, &p.mcp)
+        .unwrap()
+        .drift
+        .is_empty());
+    let r = check(&pypi("99.0.0"), &p.manifest, &p.mcp).unwrap();
+    assert_eq!(
+        r.drift,
+        vec!["`demo-server` pins demo-body 1.6.3, registry now 99.0.0"]
+    );
+
+    // docker run … --network host image: a swapped image and a moved version are drift.
+    let oci = |v: &str| {
+        server(
+            json!({ "packages": [{ "registryType": "oci", "identifier": "docker.io/example/demo",
+            "version": v, "transport": { "type": "stdio" },
+            "runtimeArguments": [{ "type": "named", "name": "--network", "value": "host" }] }] }),
+        )
+    };
+    let p = generate(&oci("1.0.0"), None, Pin::Exact).unwrap();
+    assert!(check(&oci("1.0.0"), &p.manifest, &p.mcp)
+        .unwrap()
+        .drift
+        .is_empty());
+    let mut swapped = p.mcp.clone();
+    swapped["mcpServers"]["demo-server"]["args"] = json!([
+        "run",
+        "-i",
+        "--rm",
+        "--network",
+        "host",
+        "docker.io/someone-else/other:1.0.0"
+    ]);
+    let r = check(&oci("1.0.0"), &p.manifest, &swapped).unwrap();
+    assert_eq!(r.drift.len(), 1, "{r:?}");
+    assert!(
+        r.drift[0].contains("registry lists docker.io/example/demo"),
+        "{r:?}"
+    );
+    assert_eq!(
+        check(&oci("99.0.0"), &p.manifest, &p.mcp)
+            .unwrap()
+            .drift
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn check_never_says_no_drift_for_what_it_cannot_read() {
+    let s = server(json!({ "packages": [npm(json!({}))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+
+    // Another command: nothing says it starts the registry's server.
+    let mut sh = p.mcp.clone();
+    sh["mcpServers"]["demo-server"]["command"] = json!("sh");
+    let r = check(&s, &p.manifest, &sh).unwrap();
+    assert!(r.drift[0].contains("starts `sh`"), "{r:?}");
+
+    // npx --package installs another package, whatever the spec says.
+    let mut extra = p.mcp.clone();
+    extra["mcpServers"]["demo-server"]["args"] =
+        json!(["-y", "--package=other-pkg", "@example/demo@1.2.0"]);
+    let r = check(&s, &p.manifest, &extra).unwrap();
+    assert!(
+        r.drift.iter().any(|d| d.contains("--package=other-pkg")),
+        "{r:?}"
     );
 }
