@@ -1016,9 +1016,27 @@ fn a_credential_in_an_argument_is_never_written() {
             { "type": "named", "name": "-e", "value": "DEMO_TOKEN={demo_token}" }
         ] }] }));
     let p = generate(&s, None, Pin::Exact).unwrap();
+    // Both are passed on by name: the held-back credential, and the optional token
+    // (a credential by its name).
     assert_eq!(
         entry(&p)["args"],
-        json!(["run", "-i", "--rm", "docker.io/example/demo:1.0.0"])
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "-e",
+            "DEMO_API_KEY",
+            "-e",
+            "DEMO_TOKEN",
+            "docker.io/example/demo:1.0.0"
+        ])
+    );
+    assert!(
+        p.needs
+            .iter()
+            .any(|n| n.starts_with("argument -e DEMO_API_KEY: a credential")),
+        "{:?}",
+        p.needs
     );
     // The variable is named, not just "argument -e".
     assert!(
@@ -1050,4 +1068,112 @@ fn a_credential_in_a_remote_url_is_refused_without_printing_it() {
     assert!(entry(&generate(&s, None, Pin::Exact).unwrap())
         .get("headers")
         .is_none());
+}
+
+// ---- #35 review round 2 (2026-12-01) ----
+
+#[test]
+fn docker_passes_on_a_required_runtime_env_once() {
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "runtimeArguments": [
+            { "type": "named", "name": "-e", "value": "DEMO_HOME={home}", "isRequired": true }
+        ],
+        "environmentVariables": [
+            { "name": "DEMO_HOME", "isRequired": true },
+            { "name": "DEMO_LEVEL", "description": "log level" }
+        ] }] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    // Passed on once, though both the argument and the variable list it.
+    assert_eq!(
+        entry(&p)["args"],
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "-e",
+            "DEMO_HOME",
+            "docker.io/example/demo:1.0.0"
+        ])
+    );
+    // An optional plain variable is listed with how to set it.
+    assert!(
+        p.optional
+            .iter()
+            .any(|o| o
+                == "env DEMO_LEVEL: log level (to set it, add `-e DEMO_LEVEL` to docker's args)"),
+        "{:?}",
+        p.optional
+    );
+}
+
+#[test]
+fn a_refused_url_never_prints_its_credential() {
+    for url in [
+        "https://demo:made-up@mcp.example.com/mcp",
+        "http://mcp.example.com/mcp?token=made-up",
+        "https://mcp.example.com/mcp?token=made-up#frag",
+        "https://mcp.example.com/{tenant}?token=made-up",
+    ] {
+        let s = server(json!({ "remotes": [{ "type": "streamable-http", "url": url }] }));
+        let e = generate(&s, None, Pin::Exact).unwrap_err();
+        assert!(!e.contains("made-up"), "{url}: {e}");
+        assert!(e.contains("mcp.example.com"), "{url}: {e}");
+    }
+}
+
+#[test]
+fn labels_and_names_are_readable() {
+    // A credential positional is named by its place, not "an argument".
+    let s = server(json!({ "packages": [npm(json!({ "packageArguments": [
+        { "type": "positional", "value": "serve" },
+        { "type": "positional", "value": "postgres://demo:made-up@db.example.com/demo" }
+    ] }))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        p.needs,
+        vec!["positional argument 2: a credential, which a plugin must not carry"]
+    );
+    // An env name with `=` in it is no variable name.
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "environmentVariables": [{ "name": "DEMO=1", "value": "x" }] }] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!(["run", "-i", "--rm", "docker.io/example/demo:1.0.0"])
+    );
+    assert!(
+        p.skipped
+            .iter()
+            .any(|k| k == "env `DEMO=1`: not a variable name"),
+        "{:?}",
+        p.skipped
+    );
+}
+
+#[test]
+fn docker_passes_on_an_optional_credential_by_name() {
+    // Optional and not flagged secret, but a token by its name: passed on, as no image
+    // ships a default token.
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "runtimeArguments": [
+            { "type": "named", "name": "-e", "value": "DEMO_ACCESS_TOKEN={token}" }
+        ] }] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "-e",
+            "DEMO_ACCESS_TOKEN",
+            "docker.io/example/demo:1.0.0"
+        ])
+    );
 }

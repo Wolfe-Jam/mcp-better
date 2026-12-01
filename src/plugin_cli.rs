@@ -44,8 +44,8 @@ pub fn help() -> String {
            mcp-better plugin --from server.json [...]\n\
            mcp-better plugin <registry-name> --check DIR\n\n\
          Writes DIR/plugin.json and DIR/mcp.json (Agent Plugins 1.0.0). DIR defaults to\n\
-         the plugin name. Inputs a plugin can't carry (secrets, credentials, {{variables}},\n\
-         required values with no default) are never written: they are listed, to set in your client.\n\n\
+         the plugin name. Inputs a plugin can't carry (secrets, {{variables}}, required values\n\
+         with no default, what looks like a credential) are held back and listed, to set in your client.\n\n\
          Options:\n\
            --out DIR        where to write (refuses to replace files without --force)\n\
            --latest         start the server at @latest instead of the registry's version\n\

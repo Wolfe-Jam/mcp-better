@@ -198,18 +198,42 @@ fn input(v: &Value, label: &str, optional_default: bool) -> Input {
 }
 
 /// `runtimeArguments` / `packageArguments` → argv, collecting what can't be written.
-fn args_of(list: &[Value], needs: &mut Vec<String>, optional: &mut Vec<String>) -> Vec<String> {
+/// With `docker`, a `-e NAME=…` the plugin can't write still passes `NAME` on when the
+/// user must set it (`-e NAME`), as an environment variable would.
+fn args_of(
+    list: &[Value],
+    docker: bool,
+    needs: &mut Vec<String>,
+    optional: &mut Vec<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for a in list {
+    for (i, a) in list.iter().enumerate() {
         let named = str_of(a, "type") == Some("named");
-        let label = match (named, str_of(a, "name"), str_of(a, "valueHint")) {
+        let flag = str_of(a, "name").filter(|_| named);
+        // docker `-e NAME=…` / `--env NAME=…`: the variable it sets.
+        let var = flag
+            .filter(|f| docker && matches!(*f, "-e" | "--env"))
+            .and(str_of(a, "value").or_else(|| str_of(a, "default")))
+            .and_then(|v| v.split('=').next())
+            .filter(|k| !k.is_empty() && !templated(k));
+        // A credential by its name counts as secret: no image ships a default token.
+        let secret = a.get("isSecret").and_then(Value::as_bool).unwrap_or(false)
+            || var.is_some_and(credential_name);
+        let label = match (flag, str_of(a, "valueHint")) {
             // `-e NAME={var}`: the value says which variable is meant.
-            (true, Some(n), _) => match str_of(a, "value").filter(|v| templated(v)) {
-                Some(v) => format!("argument {n} {v}"),
-                None => format!("argument {n}"),
+            (Some(n), _) => match (str_of(a, "value").filter(|v| templated(v)), var) {
+                (Some(v), _) => format!("argument {n} {v}"),
+                (None, Some(k)) => format!("argument {n} {k}"),
+                _ => format!("argument {n}"),
             },
-            (_, _, Some(h)) => format!("argument <{h}>"),
-            _ => "an argument".to_string(),
+            (None, Some(h)) => format!("argument <{h}>"),
+            _ => format!("positional argument {}", i + 1),
+        };
+        let pass_on = |out: &mut Vec<String>| {
+            if let (Some(f), Some(k)) = (flag, var) {
+                out.push(f.to_string());
+                out.push(k.to_string());
+            }
         };
         let boolean = str_of(a, "format") == Some("boolean");
         match input(a, &label, true) {
@@ -222,19 +246,32 @@ fn args_of(list: &[Value], needs: &mut Vec<String>, optional: &mut Vec<String>) 
                     }
                 }
             }
-            Input::Fixed(v) if credential_arg(str_of(a, "name").filter(|_| named), &v) => {
+            Input::Fixed(v) if credential_arg(flag, &v) => {
                 needs.push(format!(
                     "{label}: a credential, which a plugin must not carry"
                 ));
+                pass_on(&mut out);
             }
             Input::Fixed(v) => {
-                if let (true, Some(n)) = (named, str_of(a, "name")) {
+                if let Some(n) = flag {
                     out.push(n.to_string());
                 }
                 out.push(v);
             }
-            Input::Needed(w) => needs.push(w),
-            Input::Optional(w) => optional.push(w),
+            Input::Needed(w) => {
+                needs.push(w);
+                pass_on(&mut out);
+            }
+            Input::Optional(w) if secret => {
+                optional.push(w);
+                pass_on(&mut out);
+            }
+            // An optional plain one isn't passed on: with NAME unset, `-e NAME` would
+            // remove the image's own value.
+            Input::Optional(w) => optional.push(match var {
+                Some(k) => format!("{w} (to set it, add `-e {k}` to docker's args)"),
+                None => w,
+            }),
             Input::Absent => {}
         }
     }
@@ -246,6 +283,7 @@ fn args_of(list: &[Value], needs: &mut Vec<String>, optional: &mut Vec<String>) 
 /// what can't be written. A credential is never written, flagged secret or not (§9.2).
 fn env_of(
     list: &[Value],
+    docker: bool,
     needs: &mut Vec<String>,
     optional: &mut Vec<String>,
     skipped: &mut Vec<String>,
@@ -260,7 +298,15 @@ fn env_of(
             skipped.push(format!("env {name}: reserved by Agent Plugins (§9.2)"));
             continue;
         }
-        let secret = e.get("isSecret").and_then(Value::as_bool).unwrap_or(false);
+        if name.contains(['=', ' ', '\t', '\n']) {
+            skipped.push(format!("env `{name}`: not a variable name"));
+            continue;
+        }
+        let secret =
+            e.get("isSecret").and_then(Value::as_bool).unwrap_or(false) || credential_name(name);
+        // docker: an optional plain one isn't passed on (with NAME unset, `-e NAME`
+        // removes the image's own value), so say how to set it.
+        let docker_hint = format!(" (to set it, add `-e {name}` to docker's args)");
         match input(e, &format!("env {name}"), false) {
             Input::Fixed(v) if credential_env(name, &v) => {
                 needs.push(format!(
@@ -273,13 +319,17 @@ fn env_of(
                 needs.push(w);
                 users.push(name.to_string());
             }
-            Input::Optional(w) => {
+            Input::Optional(w) if secret => {
                 optional.push(w);
-                // An optional plain one isn't passed on: docker's `-e NAME` with NAME
-                // unset removes the image's own value.
-                if secret {
-                    users.push(name.to_string());
-                }
+                users.push(name.to_string());
+            }
+            Input::Optional(w) if docker => optional.push(format!("{w}{docker_hint}")),
+            Input::Optional(w) => optional.push(w),
+            Input::Absent if docker => {
+                let what = str_of(e, "description")
+                    .map(|d| format!("env {name}: {d}"))
+                    .unwrap_or_else(|| format!("env {name}"));
+                optional.push(format!("{what}{docker_hint}"));
             }
             Input::Absent => {}
         }
@@ -559,9 +609,16 @@ fn stdio_entry(
         })
         .cloned()
         .collect();
-    let runtime = args_of(&runtime_list, needs, optional);
-    let package = args_of(arr(p, "packageArguments"), needs, optional);
-    let (env, users_env) = env_of(arr(p, "environmentVariables"), needs, optional, skipped);
+    let docker = via == Via::Oci;
+    let runtime = args_of(&runtime_list, docker, needs, optional);
+    let package = args_of(arr(p, "packageArguments"), false, needs, optional);
+    let (env, users_env) = env_of(
+        arr(p, "environmentVariables"),
+        docker,
+        needs,
+        optional,
+        skipped,
+    );
 
     let (command, mut args): (&str, Vec<String>) = match via {
         Via::Npm => ("npx", vec!["-y".into()]),
@@ -601,8 +658,15 @@ fn stdio_entry(
         // `-e NAME` passes it on. Only those: with NAME unset, `-e NAME` would remove
         // the image's own value.
         for k in &users_env {
-            args.push("-e".into());
-            args.push(k.clone());
+            // Once: a runtime `-e NAME` may already pass it on.
+            let already = args.windows(2).any(|w| {
+                matches!(w[0].as_str(), "-e" | "--env")
+                    && (w[1] == *k || w[1].starts_with(&format!("{k}=")))
+            });
+            if !already {
+                args.push("-e".into());
+                args.push(k.clone());
+            }
         }
         args.push(spec);
         args.extend(package);
@@ -703,6 +767,18 @@ fn credential_header(name: &str, value: &str) -> bool {
         || credential_value(value)
 }
 
+/// `scheme://host[:port]` of a URL, without user information: safe to print.
+fn host_of(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            format!("{scheme}://{host}")
+        }
+        None => "(not an HTTP(S) URL)".to_string(),
+    }
+}
+
 /// One remote as a streamable-http / sse entry, or why not.
 fn remote_entry(
     r: &Value,
@@ -714,19 +790,21 @@ fn remote_entry(
         return Err(format!("remote ({kind}): not an Agent Plugins transport"));
     }
     let url = str_of(r, "url").unwrap_or_default();
+    // Refusals name the host only: the URL may carry a credential.
+    let url_shown = host_of(url);
+    let url = &url;
     if templated(url) {
         return Err(format!(
-            "remote {url}: the URL has a {{variable}}, which mcp.json can't fill in"
+            "remote {url_shown}: the URL has a {{variable}}, which mcp.json can't fill in"
         ));
     }
     if let Some(why) = url_problem(url) {
-        return Err(format!("remote {url}: {why}"));
+        return Err(format!("remote {url_shown}: {why}"));
     }
     if url_credential(url) {
         // Name the host only: the URL itself carries the credential.
         return Err(format!(
-            "remote {}: the URL carries a credential, which a plugin must not carry (§7.2.1)",
-            origin(url)
+            "remote {url_shown}: the URL carries a credential, which a plugin must not carry (§7.2.1)"
         ));
     }
     let mut entry = Map::new();
@@ -740,20 +818,20 @@ fn remote_entry(
         };
         if !header_name_ok(name) {
             return Err(format!(
-                "remote {url}: header name `{name}` is not a valid HTTP header name"
+                "remote {url_shown}: header name `{name}` is not a valid HTTP header name"
             ));
         }
         let lower = name.to_ascii_lowercase();
         if seen.contains(&lower) {
             return Err(format!(
-                "remote {url}: header `{name}` is listed twice (names are case-insensitive)"
+                "remote {url_shown}: header `{name}` is listed twice (names are case-insensitive)"
             ));
         }
         seen.push(lower);
         match input(h, &format!("header {name}"), false) {
             Input::Fixed(v) if !header_value_ok(&v) => {
                 return Err(format!(
-                    "remote {url}: header `{name}` has a control character in its value"
+                    "remote {url_shown}: header `{name}` has a control character in its value"
                 ));
             }
             Input::Fixed(v) if credential_header(name, &v) => needs.push(format!(
