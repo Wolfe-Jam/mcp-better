@@ -841,3 +841,74 @@ fn check_reads_an_image_pinned_by_tag_and_digest() {
         assert!(r.drift.is_empty(), "{id}: {r:?}");
     }
 }
+
+// ---- #34 review follow-ups (2026-12-01) ----
+
+#[test]
+fn a_credential_in_env_is_never_written() {
+    // §9.2: not flagged secret, still a credential by its name or its value.
+    let s = server(json!({ "packages": [npm(json!({ "environmentVariables": [
+        { "name": "DEMO_API_KEY", "value": "made-up-key-0000" },
+        { "name": "DEMO_URL", "value": "Bearer made-up-0000" },
+        { "name": "DEMO_GH", "value": "ghp_madeup000000000000" },
+        { "name": "DEMO_TOKEN_TTL", "value": "3600" },
+        { "name": "TOKENIZERS_PARALLELISM", "value": "false" },
+        { "name": "DEMO_MODE", "value": "fast" }
+    ] }))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["env"],
+        json!({ "DEMO_TOKEN_TTL": "3600", "TOKENIZERS_PARALLELISM": "false", "DEMO_MODE": "fast" })
+    );
+    for n in ["DEMO_API_KEY", "DEMO_URL", "DEMO_GH"] {
+        assert!(
+            p.needs
+                .iter()
+                .any(|w| w
+                    == &format!("env {n}: a credential, which a plugin must not carry (§9.2)")),
+            "{n}: {:?}",
+            p.needs
+        );
+    }
+}
+
+#[test]
+fn credential_header_names_include_auth_and_access_keys() {
+    for name in ["X-Auth-Key", "X-Access-Key"] {
+        let s = server(json!({ "remotes": [{ "type": "streamable-http",
+            "url": "https://example.com/mcp",
+            "headers": [{ "name": name, "value": "made-up-0000" }] }] }));
+        let p = generate(&s, None, Pin::Exact).unwrap();
+        assert!(entry(&p).get("headers").is_none(), "{name}");
+        assert!(p.needs[0].contains("a credential"), "{:?}", p.needs);
+    }
+}
+
+#[test]
+fn docker_passes_on_what_the_user_sets() {
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "environmentVariables": [
+            { "name": "DEMO_MODE", "value": "fast" },
+            { "name": "DEMO_TOKEN", "isRequired": true, "isSecret": true },
+            { "name": "DEMO_REGION" }
+        ] }] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "-e",
+            "DEMO_MODE=fast",
+            "-e",
+            "DEMO_TOKEN",
+            "-e",
+            "DEMO_REGION",
+            "docker.io/example/demo:1.0.0"
+        ])
+    );
+    assert!(check(&s, &p.manifest, &p.mcp).unwrap().drift.is_empty());
+}

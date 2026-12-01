@@ -232,14 +232,18 @@ fn args_of(list: &[Value], needs: &mut Vec<String>, optional: &mut Vec<String>) 
     out
 }
 
-/// `environmentVariables` → `(name, value)` pairs, collecting what can't be written.
+/// `environmentVariables` → the `(name, value)` pairs a plugin can write, and the names
+/// only the user can set (a secret, a credential, a `{variable}`, an optional one),
+/// collecting what can't be written. A credential is never written, flagged secret or
+/// not (§9.2).
 fn env_of(
     list: &[Value],
     needs: &mut Vec<String>,
     optional: &mut Vec<String>,
     skipped: &mut Vec<String>,
-) -> Vec<(String, String)> {
+) -> (Vec<(String, String)>, Vec<String>) {
     let mut out = Vec::new();
+    let mut users = Vec::new();
     for e in list {
         let Some(name) = str_of(e, "name") else {
             continue;
@@ -249,13 +253,76 @@ fn env_of(
             continue;
         }
         match input(e, &format!("env {name}"), false) {
-            Input::Fixed(v) => out.push((name.to_string(), v)),
+            Input::Fixed(v) if credential_env(name, &v) => needs.push(format!(
+                "env {name}: a credential, which a plugin must not carry (§9.2)"
+            )),
+            Input::Fixed(v) => {
+                out.push((name.to_string(), v));
+                continue;
+            }
             Input::Needed(w) => needs.push(w),
             Input::Optional(w) => optional.push(w),
             Input::Absent => {}
         }
+        users.push(name.to_string());
     }
-    out
+    (out, users)
+}
+
+/// Does an environment variable carry a credential? A name with a credential word in
+/// it (`DEMO_API_KEY`, `DEMO_TOKEN`; not `TOKENIZERS_PARALLELISM`) unless the value is
+/// plainly not one (`true`, `0`), or a value that looks like one whatever the name.
+fn credential_env(name: &str, value: &str) -> bool {
+    let words: Vec<String> = name
+        .to_ascii_lowercase()
+        .split(['_', '-', '.'])
+        .map(str::to_string)
+        .collect();
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let pair = |a: &str, b: &str| words.windows(2).any(|p| p[0] == a && p[1] == b);
+    let by_name = [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "credential",
+        "credentials",
+        "pat",
+    ]
+    .iter()
+    .any(|w| has(w))
+        || ["api", "auth", "access", "private", "client", "secret"]
+            .iter()
+            .any(|a| pair(a, "key"));
+    let v = value.trim();
+    let plain = v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("false")
+        || v.parse::<f64>().is_ok();
+    (by_name && !plain) || credential_value(v)
+}
+
+/// A value that is a credential by its own shape: an auth scheme, or a well-known
+/// token prefix.
+fn credential_value(value: &str) -> bool {
+    let v = value.trim_start();
+    let lower = v.to_ascii_lowercase();
+    ["bearer ", "basic ", "token "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || [
+            "sk-",
+            "sk_live_",
+            "ghp_",
+            "gho_",
+            "github_pat_",
+            "xoxb-",
+            "xoxp-",
+            "glpat-",
+            "AKIA",
+        ]
+        .iter()
+        .any(|p| v.starts_with(p) && v.len() > p.len() + 8)
 }
 
 fn package_via(p: &Value) -> Option<Via> {
@@ -347,7 +414,7 @@ fn stdio_entry(
         .collect();
     let runtime = args_of(&runtime_list, needs, optional);
     let package = args_of(arr(p, "packageArguments"), needs, optional);
-    let env = env_of(arr(p, "environmentVariables"), needs, optional, skipped);
+    let (env, users_env) = env_of(arr(p, "environmentVariables"), needs, optional, skipped);
 
     let (command, mut args): (&str, Vec<String>) = match via {
         Via::Npm => ("npx", vec!["-y".into()]),
@@ -382,6 +449,12 @@ fn stdio_entry(
         for (k, v) in &env {
             args.push("-e".into());
             args.push(format!("{k}={v}"));
+        }
+        // What the user sets in their client reaches docker, not the container:
+        // `-e NAME` passes it on (and passes nothing when it isn't set).
+        for k in &users_env {
+            args.push("-e".into());
+            args.push(k.clone());
         }
         args.push(spec);
         args.extend(package);
@@ -459,18 +532,26 @@ fn header_value_ok(value: &str) -> bool {
 /// A fixed header value that is a credential, which a plugin must not carry (§7.2.1).
 fn credential_header(name: &str, value: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    let v = value.trim_start().to_ascii_lowercase();
     matches!(
         n.as_str(),
         "authorization" | "proxy-authorization" | "cookie"
     ) || [
-        "api-key", "apikey", "api_key", "token", "secret", "password",
+        "api-key",
+        "apikey",
+        "api_key",
+        "auth-key",
+        "auth_key",
+        "access-key",
+        "access_key",
+        "private-key",
+        "token",
+        "secret",
+        "password",
+        "credential",
     ]
     .iter()
     .any(|w| n.contains(w))
-        || ["bearer ", "basic ", "token "]
-            .iter()
-            .any(|p| v.starts_with(p))
+        || credential_value(value)
 }
 
 /// One remote as a streamable-http / sse entry, or why not.
