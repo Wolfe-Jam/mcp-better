@@ -139,10 +139,10 @@ The server's MCP surface is unchanged from v0.8.0: same tools, resources and Ski
 
 We claim **everything in v0.9.0**, plus:
 
-- `--check` reports as drift anything run before the package that differs from the registry's entry, and reads the pin from the package spec alone
+- `--check` reports as drift anything run before the package that differs from the registry's entry, and a command other than npx, uvx, docker or dnx; it reads the pin from the package spec alone
 - An entry whose runner would start another package (a positional runtime argument, `uvx --from`, `npx -p/--package/-c`) is refused with the reason
-- What looks like a credential, by name or shape, is held back and listed in env, arguments, headers and remote URLs (a pattern check, not every shape)
-- A Docker plugin passes on with `-e NAME` each variable the user must set, and never removes an image's own value
+- What looks like a credential, by name or shape, is held back and listed in env, arguments and headers, and a remote whose URL carries one is refused (a pattern check, not every shape)
+- A Docker plugin passes on with `-e NAME` each variable the user must set, and only those, so an image's own value for an optional plain variable stays
 
 The server's MCP surface is unchanged from v0.8.0.
 
