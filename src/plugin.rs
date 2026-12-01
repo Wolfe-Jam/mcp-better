@@ -72,13 +72,57 @@ pub struct Plugin {
     pub skipped: Vec<String>,
 }
 
+/// Last segments too generic to name a plugin alone: `com.notion/mcp` and
+/// `com.stripe/mcp` would both be `mcp`.
+const GENERIC: [&str; 6] = [
+    "mcp",
+    "server",
+    "mcp-server",
+    "server-mcp",
+    "mcpserver",
+    "mcp.server",
+];
+
 /// A plugin name (§5.5) from a registry name: the part after the last `/`, lowercased,
 /// anything outside `a-z 0-9 - .` turned into `-`, no `--` or `..`, alphanumeric at both
-/// ends, at most 64 characters.
+/// ends, at most 64 characters. A generic last part (`mcp`, `server`, …) gets the
+/// publisher in front: `com.notion/mcp` → `notion-mcp`.
 pub fn plugin_name(registry_name: &str) -> Result<String, String> {
     let last = registry_name.rsplit('/').next().unwrap_or(registry_name);
+    let base = clean_name(last);
+    if !GENERIC.contains(&base.as_str()) {
+        return named(base, registry_name);
+    }
+    // The nearest part before the last that isn't generic itself: the segments before
+    // the last, then the namespace's labels from the right
+    // (`io.github.someone/mcp` → `someone`, `com.notion/mcp` → `notion`,
+    // `com.example.mcp/mcp` → `example`).
+    let mut segments: Vec<&str> = registry_name.rsplit('/').skip(1).collect();
+    let namespace = segments.pop().unwrap_or("");
+    let labels = namespace.rsplit('.');
+    let owner = segments
+        .into_iter()
+        .chain(labels)
+        .map(clean_name)
+        .find(|o| !o.is_empty() && !GENERIC.contains(&o.as_str()));
+    match owner {
+        Some(owner) => named(clean_name(&format!("{owner}-{last}")), registry_name),
+        None => named(base, registry_name),
+    }
+}
+
+fn named(name: String, registry_name: &str) -> Result<String, String> {
+    if name.is_empty() {
+        Err(format!("no plugin name can be made from `{registry_name}`"))
+    } else {
+        Ok(name)
+    }
+}
+
+/// Lowercase, `a-z 0-9 - .` only, no `--` or `..`, alphanumeric at both ends, ≤ 64.
+fn clean_name(raw: &str) -> String {
     let mut out = String::new();
-    for c in last.chars().flat_map(char::to_lowercase) {
+    for c in raw.chars().flat_map(char::to_lowercase) {
         let c = if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' {
             c
         } else {
@@ -91,12 +135,7 @@ pub fn plugin_name(registry_name: &str) -> Result<String, String> {
         out.push(c);
     }
     out.truncate(64);
-    let name = out.trim_end_matches(['-', '.']).to_string();
-    if name.is_empty() {
-        Err(format!("no plugin name can be made from `{registry_name}`"))
-    } else {
-        Ok(name)
-    }
+    out.trim_end_matches(['-', '.']).to_string()
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -115,7 +154,10 @@ fn templated(s: &str) -> bool {
     s.contains('{') && s.contains('}')
 }
 
-/// An input's fixed value: `value`, else `default`; never a secret or a template.
+/// An input's fixed value: `value`, else `default`; never a secret or a template. An
+/// optional environment variable's `default` is what the server does without it, so it
+/// isn't written (`optional_default: false`). An argument's always is: dropping an
+/// optional positional would shift every positional after it.
 enum Input {
     Fixed(String),
     Needed(String),
@@ -124,7 +166,7 @@ enum Input {
     Absent,
 }
 
-fn input(v: &Value, label: &str) -> Input {
+fn input(v: &Value, label: &str, optional_default: bool) -> Input {
     let required = v
         .get("isRequired")
         .and_then(Value::as_bool)
@@ -140,7 +182,14 @@ fn input(v: &Value, label: &str) -> Input {
             Input::Optional(format!("{what} (secret)"))
         };
     }
-    match str_of(v, "value").or_else(|| str_of(v, "default")) {
+    let fixed = str_of(v, "value").or_else(|| {
+        if required || optional_default {
+            str_of(v, "default")
+        } else {
+            None
+        }
+    });
+    match fixed {
         Some(s) if !templated(s) => Input::Fixed(s.to_string()),
         _ if required => Input::Needed(what),
         Some(_) => Input::Optional(what),
@@ -158,7 +207,17 @@ fn args_of(list: &[Value], needs: &mut Vec<String>, optional: &mut Vec<String>) 
             (_, _, Some(h)) => format!("argument <{h}>"),
             _ => "an argument".to_string(),
         };
-        match input(a, &label) {
+        let boolean = str_of(a, "format") == Some("boolean");
+        match input(a, &label, true) {
+            // A boolean flag is the flag alone when true, and absent when false:
+            // `--allow-write false` would be a stray positional to most CLIs.
+            Input::Fixed(v) if named && boolean => {
+                if v.eq_ignore_ascii_case("true") {
+                    if let Some(n) = str_of(a, "name") {
+                        out.push(n.to_string());
+                    }
+                }
+            }
             Input::Fixed(v) => {
                 if let (true, Some(n)) = (named, str_of(a, "name")) {
                     out.push(n.to_string());
@@ -189,7 +248,7 @@ fn env_of(
             skipped.push(format!("env {name}: reserved by Agent Plugins (§9.2)"));
             continue;
         }
-        match input(e, &format!("env {name}")) {
+        match input(e, &format!("env {name}"), false) {
             Input::Fixed(v) => out.push((name.to_string(), v)),
             Input::Needed(w) => needs.push(w),
             Input::Optional(w) => optional.push(w),
@@ -209,7 +268,18 @@ fn package_via(p: &Value) -> Option<Via> {
     }
 }
 
-/// One package as a stdio server entry.
+/// A runner flag that makes the runner start another package than the spec after it:
+/// `npx -p/--package/-c/--call`, `uvx --from`.
+fn takes_over(flag: &str, via: Via) -> bool {
+    let name = flag.split('=').next().unwrap_or(flag);
+    match via {
+        Via::Npm => matches!(name, "-p" | "--package" | "-c" | "--call"),
+        Via::Pypi => name == "--from",
+        _ => false,
+    }
+}
+
+/// One package as a stdio server entry, or why not.
 fn stdio_entry(
     p: &Value,
     via: Via,
@@ -217,13 +287,65 @@ fn stdio_entry(
     needs: &mut Vec<String>,
     optional: &mut Vec<String>,
     skipped: &mut Vec<String>,
-) -> Value {
-    let id = str_of(p, "identifier").unwrap_or_default();
+) -> Result<Value, String> {
+    let rt = str_of(p, "registryType").unwrap_or("?");
+    let Some(id) = str_of(p, "identifier") else {
+        return Err(format!("{rt}: the package has no identifier"));
+    };
+    // The package spec goes after the runtime arguments. A positional runtime argument,
+    // or `uvx --from`, takes that place: the runner would start something else.
+    let runner = match via {
+        Via::Npm => "npx",
+        Via::Pypi => "uvx",
+        Via::Nuget => "dnx",
+        Via::Oci => "docker",
+        Via::Remote => unreachable!("remotes are not stdio"),
+    };
+    for a in arr(p, "runtimeArguments") {
+        let named = str_of(a, "type") == Some("named");
+        let fixed = str_of(a, "value").or_else(|| str_of(a, "default"));
+        // The flag itself: a named argument's name, or a positional whose value is a
+        // flag (`-y`, `--package=x`). A positional that isn't a flag is a command.
+        let flag = if named {
+            str_of(a, "name")
+        } else {
+            fixed.filter(|v| v.starts_with('-'))
+        };
+        if !named
+            && flag.is_none()
+            && (fixed.is_some() || a.get("isRequired") == Some(&json!(true)))
+        {
+            return Err(format!(
+                "{rt} {id}: runtimeArguments has a positional `{}`, which {runner} would start in place of the package",
+                fixed.unwrap_or("<value>")
+            ));
+        }
+        if let Some(f) = flag.filter(|f| takes_over(f, via)) {
+            return Err(format!(
+                "{rt} {id}: runtimeArguments uses `{f}`, so {runner} would start another package than {id}"
+            ));
+        }
+    }
     let version = match pin {
         Pin::Exact => str_of(p, "version"),
         Pin::Latest => None,
     };
-    let runtime = args_of(arr(p, "runtimeArguments"), needs, optional);
+    // `npx -y` is already written: drop a runtime `-y` / `--yes`, with any value it carries.
+    let runtime_list: Vec<Value> = arr(p, "runtimeArguments")
+        .iter()
+        .filter(|a| {
+            via != Via::Npm || {
+                let f = if str_of(a, "type") == Some("named") {
+                    str_of(a, "name")
+                } else {
+                    str_of(a, "value").or_else(|| str_of(a, "default"))
+                };
+                !matches!(f, Some("-y" | "--yes"))
+            }
+        })
+        .cloned()
+        .collect();
+    let runtime = args_of(&runtime_list, needs, optional);
     let package = args_of(arr(p, "packageArguments"), needs, optional);
     let env = env_of(arr(p, "environmentVariables"), needs, optional, skipped);
 
@@ -232,7 +354,7 @@ fn stdio_entry(
         Via::Pypi => ("uvx", vec![]),
         Via::Nuget => ("dnx", vec![]),
         Via::Oci => ("docker", vec!["run".into(), "-i".into(), "--rm".into()]),
-        Via::Remote => unreachable!("remotes are not stdio"),
+        Via::Remote => unreachable!(),
     };
     args.extend(runtime);
     let spec = match via {
@@ -275,26 +397,80 @@ fn stdio_entry(
         }
     }
     entry.insert("args".into(), json!(args));
-    Value::Object(entry)
+    Ok(Value::Object(entry))
 }
 
-/// HTTPS, or HTTP on a loopback host (§7.2.1).
-fn url_allowed(url: &str) -> bool {
-    if let Some(rest) = url.strip_prefix("https://") {
-        return !rest.is_empty();
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
+/// Why a remote URL can't go in `mcp.json` (§7.2.1), or `None` if it can: absolute
+/// HTTP(S), no user information, no fragment, HTTPS unless the host is exactly
+/// `localhost` or a loopback IP literal (127.0.0.0/8, `[::1]`).
+fn url_problem(url: &str) -> Option<&'static str> {
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Some("not an HTTP(S) URL");
     };
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = host.rsplit_once(':').map_or(host, |(h, p)| {
-        if p.chars().all(|c| c.is_ascii_digit()) {
-            h
-        } else {
-            host
-        }
-    });
-    host == "localhost" || host == "[::1]" || host.starts_with("127.")
+    if url.contains('#') {
+        return Some("has a fragment");
+    }
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Some("has user information");
+    }
+    // Drop a `:port` (digits after the last colon; `[::1]` ends in `]`, not a digit).
+    let host = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    if host.is_empty() {
+        return Some("has no host");
+    }
+    if https || host.eq_ignore_ascii_case("localhost") || host == "[::1]" || loopback_v4(host) {
+        None
+    } else {
+        Some("not HTTPS (only a loopback host may use HTTP)")
+    }
+}
+
+/// `127.a.b.c` with four decimal octets.
+fn loopback_v4(host: &str) -> bool {
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4
+        && octets[0] == "127"
+        && octets
+            .iter()
+            .all(|o| !o.is_empty() && o.len() <= 3 && o.parse::<u8>().is_ok())
+}
+
+/// An HTTP header name: one RFC 9110 token.
+fn header_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+/// An HTTP header value: no control characters except tab.
+fn header_value_ok(value: &str) -> bool {
+    !value.chars().any(|c| c.is_control() && c != '\t')
+}
+
+/// A fixed header value that is a credential, which a plugin must not carry (§7.2.1).
+fn credential_header(name: &str, value: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let v = value.trim_start().to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "authorization" | "proxy-authorization" | "cookie"
+    ) || [
+        "api-key", "apikey", "api_key", "token", "secret", "password",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+        || ["bearer ", "basic ", "token "]
+            .iter()
+            .any(|p| v.starts_with(p))
 }
 
 /// One remote as a streamable-http / sse entry, or why not.
@@ -313,20 +489,39 @@ fn remote_entry(
             "remote {url}: the URL has a {{variable}}, which mcp.json can't fill in"
         ));
     }
-    if !url_allowed(url) {
-        return Err(format!(
-            "remote {url}: not HTTPS (only a loopback host may use HTTP)"
-        ));
+    if let Some(why) = url_problem(url) {
+        return Err(format!("remote {url}: {why}"));
     }
     let mut entry = Map::new();
     entry.insert("type".into(), json!(kind));
     entry.insert("url".into(), json!(url));
     let mut headers = Map::new();
+    let mut seen: Vec<String> = Vec::new();
     for h in arr(r, "headers") {
         let Some(name) = str_of(h, "name") else {
             continue;
         };
-        match input(h, &format!("header {name}")) {
+        if !header_name_ok(name) {
+            return Err(format!(
+                "remote {url}: header name `{name}` is not a valid HTTP header name"
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            return Err(format!(
+                "remote {url}: header `{name}` is listed twice (names are case-insensitive)"
+            ));
+        }
+        seen.push(lower);
+        match input(h, &format!("header {name}"), false) {
+            Input::Fixed(v) if !header_value_ok(&v) => {
+                return Err(format!(
+                    "remote {url}: header `{name}` has a control character in its value"
+                ));
+            }
+            Input::Fixed(v) if credential_header(name, &v) => needs.push(format!(
+                "header {name}: a credential, which a plugin must not carry (§7.2.1)"
+            )),
             Input::Fixed(v) => {
                 headers.insert(name.to_string(), json!(v));
             }
@@ -382,16 +577,17 @@ pub fn generate(server: &Value, via: Option<Via>, pin: Pin) -> Result<Plugin, St
     for want in order {
         for (v, item) in options.iter().filter(|(v, _)| *v == want) {
             let (mut needs, mut optional) = (Vec::new(), Vec::new());
-            let entry = if *v == Via::Remote {
-                match remote_entry(item, &mut needs, &mut optional) {
-                    Ok(e) => e,
-                    Err(why) => {
-                        skipped.push(why);
-                        continue;
-                    }
-                }
+            let built = if *v == Via::Remote {
+                remote_entry(item, &mut needs, &mut optional)
             } else {
                 stdio_entry(item, *v, pin, &mut needs, &mut optional, &mut skipped)
+            };
+            let entry = match built {
+                Ok(e) => e,
+                Err(why) => {
+                    skipped.push(why);
+                    continue;
+                }
             };
             let mut manifest = Map::new();
             manifest.insert("$schema".into(), json!(PLUGIN_SCHEMA));
@@ -475,12 +671,9 @@ fn origin(url: &str) -> &str {
         .map_or(url, |k| &url[..after + k])
 }
 
-/// The package identifier an on-disk stdio entry starts (version and tag removed).
-fn started_package(entry: &Value, via: Via) -> Option<(String, Option<String>)> {
-    let args: Vec<&str> = arr(entry, "args")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+/// A package spec token split into identifier and version (tag), e.g.
+/// `@scope/pkg@1.2.0`, `pkg==1.0`, `pkg[extra]==1.0`, `ghcr.io/o/img:2.0`.
+fn split_spec(tok: &str, via: Via) -> (String, Option<String>) {
     let split_at = |spec: &str, sep: &str| -> (String, Option<String>) {
         // A scoped npm name starts with `@`: the version separator is the last one.
         match spec.rfind(sep).filter(|&k| k > 0) {
@@ -492,42 +685,131 @@ fn started_package(entry: &Value, via: Via) -> Option<(String, Option<String>)> 
         }
     };
     match via {
-        Via::Npm | Via::Nuget => args
-            .iter()
-            .find(|a| !a.starts_with('-') && a.contains('@') && a.rfind('@') != Some(0))
-            .map(|a| split_at(a, "@")),
-        Via::Pypi => args.iter().find(|a| !a.starts_with('-')).map(|a| {
-            if a.contains("==") {
-                split_at(a, "==")
+        Via::Pypi => {
+            let (id, v) = if tok.contains("==") {
+                split_at(tok, "==")
             } else {
-                split_at(a, "@")
-            }
-        }),
-        Via::Oci => {
-            // `docker run -i --rm [-e K=V]… image …`: the first bare token after the flags.
-            let mut it = args.iter().skip_while(|a| **a != "run").skip(1);
-            let mut image = None;
-            while let Some(a) = it.next() {
-                if *a == "-e" || *a == "--env" {
-                    it.next();
-                } else if !a.starts_with('-') {
-                    image = Some(*a);
-                    break;
-                }
-            }
-            image.map(|img| {
-                let slash = img.rfind('/').map_or(0, |k| k + 1);
-                match img[slash..].rfind(':') {
-                    Some(k) => (
-                        img[..slash + k].to_string(),
-                        Some(img[slash + k + 1..].to_string()),
-                    ),
-                    None => (img.to_string(), None),
-                }
-            })
+                split_at(tok, "@")
+            };
+            // Extras don't change which package starts.
+            (id.split('[').next().unwrap_or(&id).to_string(), v)
         }
-        Via::Remote => None,
+        Via::Oci => {
+            // `name[:tag][@digest]`: the digest's own `:` (`sha256:…`) is not a tag.
+            let slash = tok.rfind('/').map_or(0, |k| k + 1);
+            let tail = &tok[slash..];
+            let name_end = tail.find('@').unwrap_or(tail.len());
+            let k = tail[..name_end].rfind(':').unwrap_or(name_end);
+            if k == tail.len() {
+                (tok.to_string(), None)
+            } else {
+                (
+                    tok[..slash + k].to_string(),
+                    Some(tok[slash + k + 1..].to_string()),
+                )
+            }
+        }
+        _ => split_at(tok, "@"),
     }
+}
+
+/// The bare (non-flag) tokens of an on-disk stdio entry that could name its package: for
+/// docker, those after `run`, without `-e`/`--env` values.
+fn spec_candidates(entry: &Value, via: Via) -> Vec<&str> {
+    let args: Vec<&str> = arr(entry, "args")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    if via == Via::Oci {
+        for a in it.by_ref() {
+            if *a == "run" {
+                break;
+            }
+        }
+    }
+    while let Some(a) = it.next() {
+        if via == Via::Oci && (*a == "-e" || *a == "--env") {
+            it.next();
+        } else if !a.starts_with('-') {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// The package an on-disk stdio entry starts. With `want`, the token whose identifier is
+/// that one (so `3.12` in `uvx --python 3.12 pkg==1.0` is never read as the package);
+/// without it, a best guess for the message.
+fn started_package(
+    entry: &Value,
+    via: Via,
+    want: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let tokens = spec_candidates(entry, via);
+    match want {
+        Some(id) => tokens
+            .iter()
+            .map(|t| split_spec(t, via))
+            .find(|(got, _)| got == id),
+        None => {
+            let looks_like = |t: &&&str| match via {
+                Via::Npm | Via::Nuget => t.contains('@') && t.rfind('@') != Some(0),
+                Via::Pypi => t.contains("==") || t.contains('@'),
+                _ => t.contains('/') || t.contains(':'),
+            };
+            tokens
+                .iter()
+                .find(looks_like)
+                .or_else(|| {
+                    if via == Via::Npm || via == Via::Nuget {
+                        None
+                    } else {
+                        tokens.first()
+                    }
+                })
+                .map(|t| split_spec(t, via))
+        }
+    }
+}
+
+/// The registry identifiers (tag removed) of the packages listed for `via`.
+fn registry_ids(server: &Value, via: Via) -> Vec<String> {
+    arr(server, "packages")
+        .iter()
+        .filter(|p| package_via(p) == Some(via))
+        .filter_map(|p| str_of(p, "identifier"))
+        // As `split_spec` reads it back: no OCI tag or digest, no PyPI extras.
+        .map(|i| split_spec(i, via).0)
+        .collect()
+}
+
+/// The arguments before the package spec `id`, without what doesn't change which server
+/// starts (`npx -y`, docker `-e NAME=value`), sorted so flag order doesn't count.
+/// `None` when `id` isn't started.
+fn before_spec(entry: &Value, via: Via, id: &str) -> Option<Vec<String>> {
+    let args: Vec<&str> = arr(entry, "args")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let at = args
+        .iter()
+        .position(|a| !a.starts_with('-') && split_spec(a, via).0 == id)?;
+    let mut out = Vec::new();
+    let mut it = args[..at].iter();
+    while let Some(a) = it.next() {
+        match (via, *a) {
+            (Via::Npm, "-y" | "--yes") => {}
+            (Via::Oci, "-e" | "--env") => {
+                it.next();
+            }
+            (Via::Oci, a) if a.starts_with("--env=") => {}
+            _ => out.push(a.to_string()),
+        }
+    }
+    out.sort();
+    Some(out)
 }
 
 /// Does this on-disk entry run this registry server?
@@ -539,23 +821,11 @@ fn runs(entry: &Value, server: &Value) -> bool {
                 .iter()
                 .any(|r| origin(str_of(r, "url").unwrap_or_default()) == origin(url))
         }
-        Some(via) => started_package(entry, via).is_some_and(|(id, _)| {
-            arr(server, "packages").iter().any(|p| {
-                package_via(p) == Some(via)
-                    && str_of(p, "identifier").is_some_and(|i| strip_tag(i, via) == id)
-            })
-        }),
+        Some(via) => registry_ids(server, via)
+            .iter()
+            .any(|id| started_package(entry, via, Some(id)).is_some()),
         None => false,
     }
-}
-
-/// An OCI identifier without its tag; other identifiers as they are.
-fn strip_tag(id: &str, via: Via) -> &str {
-    if via != Via::Oci {
-        return id;
-    }
-    let slash = id.rfind('/').map_or(0, |k| k + 1);
-    id[slash..].rfind(':').map_or(id, |k| &id[..slash + k])
 }
 
 /// Compare an on-disk plugin with what the registry lists now, whoever wrote it.
@@ -599,13 +869,28 @@ pub fn check(server: &Value, manifest: &Value, mcp: &Value) -> Result<Report, St
     }
 
     let Some(via) = via_of(on_disk) else {
-        r.notes.push(format!(
-            "`{key}` starts `{}`, a command this check can't read",
+        // Not npx, uvx, docker, dnx or a remote: nothing here says it starts the
+        // registry's server, so "no drift" would be a claim this check can't make.
+        r.drift.push(format!(
+            "`{key}` starts `{}`, not a runner for anything the registry lists",
             str_of(on_disk, "command").unwrap_or("?")
         ));
         return Ok(r);
     };
-    let pin = pin_of(on_disk);
+    // The pin is the package spec's own: `@latest` on another argument says nothing.
+    let pin = match registry_ids(server, via)
+        .iter()
+        .find_map(|id| started_package(on_disk, via, Some(id)))
+    {
+        Some((_, ver)) if via != Via::Remote => {
+            if ver.as_deref() == Some("latest") {
+                Pin::Latest
+            } else {
+                Pin::Exact
+            }
+        }
+        _ => pin_of(on_disk),
+    };
     match generate(server, Some(via), pin) {
         Err(_) => r.drift.push(format!(
             "`{key}` runs via {}, but the registry lists nothing for that now",
@@ -639,23 +924,58 @@ pub fn check(server: &Value, manifest: &Value, mcp: &Value) -> Result<Report, St
                     }
                 }
             } else {
-                let got = started_package(on_disk, via);
-                let exp = started_package(expected, via);
-                match (got, exp) {
-                    (Some((gid, gver)), Some((eid, ever))) if gid == eid => {
-                        if pin == Pin::Exact && gver != ever {
+                // The registry's package, as the expected entry starts it.
+                let exp = registry_ids(server, via)
+                    .into_iter()
+                    .find_map(|id| started_package(expected, via, Some(&id)));
+                let Some((eid, ever)) = exp else {
+                    r.drift.push(format!(
+                        "`{key}`: the registry's package for {} can't be read, so no-drift can't be claimed",
+                        via.as_str()
+                    ));
+                    return Ok(r);
+                };
+                {
+                    match started_package(on_disk, via, Some(&eid)) {
+                        Some((gid, gver)) => {
+                            // What runs before the spec can start something else
+                            // (`uvx other-pkg demo`, `docker run … other/image demo`).
+                            let (got, want) = (
+                                before_spec(on_disk, via, &eid).unwrap_or_default(),
+                                before_spec(expected, via, &eid).unwrap_or_default(),
+                            );
+                            if got != want {
+                                r.drift.push(format!(
+                                    "`{key}` passes {got:?} to {} before {gid}, the registry's entry {want:?}",
+                                    via.as_str()
+                                ));
+                            }
+                            if pin == Pin::Exact && gver != ever {
+                                r.drift.push(format!(
+                                    "`{key}` pins {gid} {}, registry now {}",
+                                    gver.as_deref().unwrap_or("(no version)"),
+                                    ever.as_deref().unwrap_or("(no version)")
+                                ));
+                            }
+                        }
+                        None => r.drift.push(format!(
+                            "`{key}` starts {}, registry lists {eid}",
+                            started_package(on_disk, via, None)
+                                .map_or("an unreadable package".to_string(), |(g, _)| g)
+                        )),
+                    }
+                }
+                // `npx --package X` installs X, whatever the spec after it says.
+                if via == Via::Npm {
+                    for a in arr(on_disk, "args").iter().filter_map(Value::as_str) {
+                        let adds = a == "-p" || a == "--package" || a.starts_with("--package=");
+                        let listed = arr(expected, "args").iter().any(|e| e == a);
+                        if adds && !listed {
                             r.drift.push(format!(
-                                "`{key}` pins {gid} {}, registry now {}",
-                                gver.as_deref().unwrap_or("(no version)"),
-                                ever.as_deref().unwrap_or("(no version)")
+                                "`{key}` passes `{a}` to npx, which installs another package"
                             ));
                         }
                     }
-                    (got, Some((eid, _))) => r.drift.push(format!(
-                        "`{key}` starts {}, registry lists {eid}",
-                        got.map_or("an unreadable package".to_string(), |(g, _)| g)
-                    )),
-                    _ => {}
                 }
                 for field in ["args", "env"] {
                     if on_disk.get(field) != expected.get(field) && r.drift.is_empty() {

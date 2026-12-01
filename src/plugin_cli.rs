@@ -122,12 +122,26 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
     }))
 }
 
+/// One URL path segment: everything outside RFC 3986 unreserved characters is
+/// percent-encoded (a `/` in the registry name included).
+fn encode_segment(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// The registry's latest entry for `name`.
 pub fn fetch(registry: &str, name: &str) -> Result<Value, String> {
     let url = format!(
         "{}/v0/servers/{}/versions/latest",
         registry.trim_end_matches('/'),
-        name.replace('%', "%25").replace('/', "%2F")
+        encode_segment(name)
     );
     let mut resp = ureq::get(&url)
         .header("Accept", "application/json")
