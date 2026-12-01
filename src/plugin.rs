@@ -695,13 +695,18 @@ fn split_spec(tok: &str, via: Via) -> (String, Option<String>) {
             (id.split('[').next().unwrap_or(&id).to_string(), v)
         }
         Via::Oci => {
+            // `name[:tag][@digest]`: the digest's own `:` (`sha256:…`) is not a tag.
             let slash = tok.rfind('/').map_or(0, |k| k + 1);
-            match tok[slash..].rfind(':') {
-                Some(k) => (
+            let tail = &tok[slash..];
+            let name_end = tail.find('@').unwrap_or(tail.len());
+            let k = tail[..name_end].rfind(':').unwrap_or(name_end);
+            if k == tail.len() {
+                (tok.to_string(), None)
+            } else {
+                (
                     tok[..slash + k].to_string(),
                     Some(tok[slash + k + 1..].to_string()),
-                ),
-                None => (tok.to_string(), None),
+                )
             }
         }
         _ => split_at(tok, "@"),
@@ -775,8 +780,8 @@ fn registry_ids(server: &Value, via: Via) -> Vec<String> {
         .iter()
         .filter(|p| package_via(p) == Some(via))
         .filter_map(|p| str_of(p, "identifier"))
-        // As `split_spec` reads it back: no OCI tag, no PyPI extras.
-        .map(|i| split_spec(strip_tag(i, via), via).0)
+        // As `split_spec` reads it back: no OCI tag or digest, no PyPI extras.
+        .map(|i| split_spec(i, via).0)
         .collect()
 }
 
@@ -821,15 +826,6 @@ fn runs(entry: &Value, server: &Value) -> bool {
             .any(|id| started_package(entry, via, Some(id)).is_some()),
         None => false,
     }
-}
-
-/// An OCI identifier without its tag; other identifiers as they are.
-fn strip_tag(id: &str, via: Via) -> &str {
-    if via != Via::Oci {
-        return id;
-    }
-    let slash = id.rfind('/').map_or(0, |k| k + 1);
-    id[slash..].rfind(':').map_or(id, |k| &id[..slash + k])
 }
 
 /// Compare an on-disk plugin with what the registry lists now, whoever wrote it.

@@ -822,3 +822,22 @@ fn a_generic_namespace_label_is_skipped_for_the_publisher() {
         plugin_name("com.example-b.mcp/mcp").unwrap()
     );
 }
+
+#[test]
+fn check_reads_an_image_pinned_by_tag_and_digest() {
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let oci = |id: String| {
+        server(
+            json!({ "packages": [{ "registryType": "oci", "identifier": id,
+        "transport": { "type": "stdio" } }] }),
+        )
+    };
+    for id in [
+        format!("docker.io/example/demo:1.0.0@{digest}"),
+        format!("docker.io/example/demo@{digest}"),
+    ] {
+        let p = generate(&oci(id.clone()), None, Pin::Exact).unwrap();
+        let r = check(&oci(id.clone()), &p.manifest, &p.mcp).unwrap();
+        assert!(r.drift.is_empty(), "{id}: {r:?}");
+    }
+}
