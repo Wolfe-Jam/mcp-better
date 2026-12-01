@@ -14,6 +14,7 @@
 - **Credentials held back** (Agent Plugins §9.2, §7.2.1): what looks like one by its name (`DEMO_API_KEY`, `DB_PASS`, `--token`) or its shape (`Bearer …`, `ghp_…`, a JWT, `postgres://user:pw@…`, `?token=`) is listed by name, never written, in env, arguments, headers and remote URLs, flagged secret or not. File paths, plain URLs and settings about one (`DEMO_TOKEN_TTL`) are written. It's a pattern check: keep credentials out of the registry entry. A refused URL is shown as its host only.
 - **Docker gets the user's values:** each variable the user must set (required, secret or a credential) is passed on with `-e NAME`, once, whether listed as an env var or a runtime `-e NAME=…`. An optional plain one is listed with how to add it, since `-e NAME` with nothing set removes the image's own value.
 - **§7.2.1 URLs and headers:** loopback is exactly `localhost`, `127.x.x.x` or `[::1]`; user information, fragments, invalid or case-duplicate header names and control characters are refused. Boolean flags are the flag alone when true and absent when false. An optional env default is no longer written; an argument's still is. The registry name is percent-encoded in the fetch URL.
+- **`plugin --help` names every exit 3:** an entry with nothing a plugin can start exits 3, as it did in 0.9.0; the help said only "fetch, read or write failed".
 
 ## [0.9.0] — 2026-11-28 — a plugin from the registry
 
