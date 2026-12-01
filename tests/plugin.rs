@@ -905,10 +905,149 @@ fn docker_passes_on_what_the_user_sets() {
             "DEMO_MODE=fast",
             "-e",
             "DEMO_TOKEN",
-            "-e",
-            "DEMO_REGION",
             "docker.io/example/demo:1.0.0"
         ])
     );
     assert!(check(&s, &p.manifest, &p.mcp).unwrap().drift.is_empty());
+}
+
+// ---- #35 review fixes (2026-12-01) ----
+
+#[test]
+fn docker_never_removes_the_images_own_value() {
+    // `-e NAME` with NAME unset removes the image's ENV: only what the user must set
+    // (required, secret) is passed on; an optional plain one is listed, not passed.
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "environmentVariables": [
+            { "name": "DEMO_REGION", "default": "eu" },
+            { "name": "DEMO_LEVEL" },
+            { "name": "DEMO_HOME", "isRequired": true },
+            { "name": "DEMO_SEAL", "isSecret": true }
+        ] }] }));
+    let args = entry(&generate(&s, None, Pin::Exact).unwrap())["args"].clone();
+    assert_eq!(
+        args,
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "-e",
+            "DEMO_HOME",
+            "-e",
+            "DEMO_SEAL",
+            "docker.io/example/demo:1.0.0"
+        ])
+    );
+}
+
+fn env_written(vars: Value) -> (Value, Vec<String>) {
+    let s = server(json!({ "packages": [npm(json!({ "environmentVariables": vars }))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    (entry(&p).get("env").cloned().unwrap_or(json!({})), p.needs)
+}
+
+#[test]
+fn credentials_by_name_and_shape_never_settings() {
+    let (env, needs) = env_written(json!([
+        // Held back: a credential name with a real-looking value, or a credential shape.
+        { "name": "DEMO_PASSWORD", "value": "12345678" },
+        { "name": "DEMO_TOKEN", "value": "1e10" },
+        { "name": "OPENAI_KEY", "value": "made-up-0000" },
+        { "name": "DB_PASS", "value": "made-up-0000" },
+        { "name": "DEMO_PWD", "value": "made-up-0000" },
+        { "name": "demoApiToken", "value": "made-up-0000" },
+        { "name": "DEMO_JWT", "value": "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.c2ln" },
+        { "name": "DEMO_DB", "value": "postgres://demo:made-up@db.example.com/demo" },
+        { "name": "DEMO_GOOGLE", "value": "AIzaMadeUp0000000000000" },
+        // Written: settings about a credential, paths, plain URLs, booleans.
+        { "name": "DEMO_CLIENT_KEY", "value": "/certs/client.key" },
+        { "name": "DEMO_TOKEN_URL", "value": "https://auth.example.com/token" },
+        { "name": "DEMO_TOKEN_TTL", "value": "3600" },
+        { "name": "DEMO_SECRET_NAME", "value": "demo-secret" },
+        { "name": "DEMO_PASSWORD_AUTH", "value": "true" }
+    ]));
+    assert_eq!(
+        env,
+        json!({
+            "DEMO_CLIENT_KEY": "/certs/client.key",
+            "DEMO_TOKEN_URL": "https://auth.example.com/token",
+            "DEMO_TOKEN_TTL": "3600",
+            "DEMO_SECRET_NAME": "demo-secret",
+            "DEMO_PASSWORD_AUTH": "true"
+        })
+    );
+    assert_eq!(needs.len(), 9, "{needs:?}");
+    // Listed by name only: the value is never printed.
+    assert!(needs.iter().all(|n| !n.contains("made-up")), "{needs:?}");
+}
+
+#[test]
+fn a_credential_in_an_argument_is_never_written() {
+    let s = server(json!({ "packages": [npm(json!({ "packageArguments": [
+        { "type": "named", "name": "--api-key", "value": "made-up-key-0000" },
+        { "type": "named", "name": "--token", "value": "ghp_madeup0000000000000" },
+        { "type": "positional", "value": "--auth=Bearer made-up-0000" },
+        { "type": "positional", "value": "postgres://demo:made-up@db.example.com/demo" },
+        { "type": "named", "name": "--token-file", "value": "/run/secrets/demo" },
+        { "type": "named", "name": "--port", "value": "8080" }
+    ] }))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!([
+            "-y",
+            "@example/demo@1.2.0",
+            "--token-file",
+            "/run/secrets/demo",
+            "--port",
+            "8080"
+        ])
+    );
+    assert_eq!(p.needs.len(), 4, "{:?}", p.needs);
+
+    // docker `-e NAME=value` as a runtime argument is judged as the env pair.
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "runtimeArguments": [
+            { "type": "named", "name": "-e", "value": "DEMO_API_KEY=made-up-0000" },
+            { "type": "named", "name": "-e", "value": "DEMO_TOKEN={demo_token}" }
+        ] }] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!(["run", "-i", "--rm", "docker.io/example/demo:1.0.0"])
+    );
+    // The variable is named, not just "argument -e".
+    assert!(
+        p.needs
+            .iter()
+            .chain(&p.optional)
+            .any(|n| n.contains("DEMO_TOKEN={demo_token}")),
+        "{:?} {:?}",
+        p.needs,
+        p.optional
+    );
+}
+
+#[test]
+fn a_credential_in_a_remote_url_is_refused_without_printing_it() {
+    let s = server(json!({ "remotes": [{ "type": "streamable-http",
+        "url": "https://mcp.example.com/mcp?token=made-up-0000" }] }));
+    let e = generate(&s, None, Pin::Exact).unwrap_err();
+    assert!(e.contains("carries a credential"), "{e}");
+    assert!(!e.contains("made-up"), "{e}");
+    // A query that isn't a credential is fine.
+    let s = server(json!({ "remotes": [{ "type": "streamable-http",
+        "url": "https://mcp.example.com/mcp?region=eu" }] }));
+    assert!(generate(&s, None, Pin::Exact).is_ok());
+    // The header spelling with an underscore.
+    let s = server(json!({ "remotes": [{ "type": "streamable-http",
+        "url": "https://mcp.example.com/mcp",
+        "headers": [{ "name": "X-Private_Key", "value": "made-up-0000" }] }] }));
+    assert!(entry(&generate(&s, None, Pin::Exact).unwrap())
+        .get("headers")
+        .is_none());
 }
