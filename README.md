@@ -61,9 +61,9 @@ mcp-better plugin <registry-name> --check ./mcp-better      # exit 1 if the regi
 mcp-better plugin --from server.json --out ./plugin         # offline, from a file
 ```
 
-- **How it runs the server:** npm via `npx`, PyPI via `uvx`, a remote (HTTPS), OCI via `docker`, NuGet via `dnx`, the first the entry has (`--via` picks one). Crates and `.mcpb` bundles have no one-command runner, so they are named, not used.
+- **How it runs the server:** npm via `npx`, PyPI via `uvx`, a remote (HTTPS), OCI via `docker`, NuGet via `dnx`, the first the entry has (`--via` picks one). Crates and `.mcpb` bundles have no one-command runner, so they are named, not used. An entry whose runner would start another package (a positional runtime argument, `uvx --from`, `npx -p`) is refused with the reason. A Docker plugin passes on with `-e NAME` each variable you must set in your client; an optional one is listed with how to add it, since `-e NAME` with nothing set removes the image's own value.
 - **What it holds back:** secrets, values with a `{variable}`, required values with no default, and what looks like a credential by its name or shape, flagged secret or not, in env, arguments, headers or a remote URL. That last one is a pattern check, so it can miss an unusual one: keep credentials out of the registry entry. `mcp.json` has no secret field and expands only `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` (spec §7.2, §9), so each one is listed for you to set in your client, instead of a server that fails to start with no message.
-- **`--check`** works on any plugin, ours or hand-written: it finds the server by its package or remote, even under the author's own key. Drift (exit 1) is what changes which server starts: another package or runner, a pin the registry has moved past, a remote on another host. Extra arguments, another path on the same host and the plugin's own version are notes. A plugin on `@latest` is never asked to bump.
+- **`--check`** works on any plugin, ours or hand-written: it finds the server by its package or remote, even under the author's own key. Drift (exit 1) is what changes which server starts: another package or runner, something else run before the package, a pin the registry has moved past, a remote on another host. Extra arguments, another path on the same host and the plugin's own version are notes. A plugin on `@latest` is never asked to bump.
 
 ## What is 7/28?
 
@@ -94,6 +94,7 @@ Humans say **7/28**. Machines negotiate **`2026-07-28`**.
 | **v0.7** | Same era + **tools say what they do** — every tool carries all four annotation hints (read-only, not destructive, idempotent, closed world) · `confirm_echo` asks only clients that declare elicitation (else `-32021`) · `server/discover` stamped like the lists · a strict command line (`--version`, unknown arguments exit 2) |
 | **v0.8** | Same era + **confirmations that hold** — `confirm_echo`'s `requestState` expires after 5 minutes · a changed `message` in round 2 is refused (`-32602`) · strict SKILL.md frontmatter (refuses what YAML reads differently) · single-file skills by design |
 | **v0.9** | Same era + **a plugin from the registry** — A plugin is packaging: `mcp-better plugin` turns an MCP Registry entry into an Agent Plugins folder, and `--check` says when the registry has moved on. · Windows ARM `npx` points to `cargo install` |
+| **v0.9.1** | Same era + **plugins you can install as-is** — `--check` sees what runs before the package · commands that start another package refused · credentials held back by name or shape · Docker passes on what you must set · names no longer collide on `mcp` |
 
 ## What BETTER means
 
@@ -145,11 +146,11 @@ MCP_BETTER_BIN="$(pwd)/target/debug/mcp-better" cargo run --example mrtr-client
 ```bash
 cargo run --release
 # install from crates.io — first hit compiles deps once (see above):
-cargo install mcp-better --version 0.9.0 --locked
-mcp-better --version   # mcp-better 0.9.0
+cargo install mcp-better --version 0.9.1 --locked
+mcp-better --version   # mcp-better 0.9.1
 mcp-better --help
 # optional lying companion (teaching only — not for hosts):
-# cargo install mcp-better --version 0.9.0 --locked --bin mcp-worse
+# cargo install mcp-better --version 0.9.1 --locked --bin mcp-worse
 ```
 
 **Streamable HTTP** (local demo only — see [SECURITY.md](./SECURITY.md)):
@@ -180,7 +181,7 @@ cargo run --release -- --http
 
 All three are annotated `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`: they read only, change nothing and stay in the process.
 
-## Protocol claims (v0.9.0 — same 7/28 era · the official conformance suite in CI)
+## Protocol claims (v0.9.1 — same 7/28 era · the official conformance suite in CI)
 
 | Surface | Status |
 |---------|--------|

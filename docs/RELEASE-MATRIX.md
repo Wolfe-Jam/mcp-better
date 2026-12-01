@@ -242,13 +242,27 @@ Same 7/28 era. Matrix not rewritten per patch; receipts live in CHANGELOG + GH R
 
 | # | Surface | Required? | v0.9.0 | Notes |
 |---|---------|:---------:|:------:|-------|
-| M1 | Doc Gate (lockstep **0.9.0**, every README / guide pin) | **Yes** | ⏳ | `doc-gate.sh` in CI on the release commit |
-| M5 | `scripts/ci.sh` | **Yes** | ⏳ | CI on the release commit |
+| M1 | Doc Gate (lockstep **0.9.0**, every README / guide pin) | **Yes** | ✅ | `doc-gate.sh` in CI on the release commit |
+| M5 | `scripts/ci.sh` | **Yes** | ✅ | CI on the release commit |
 | P1 | Plugin files follow Agent Plugins 1.0.0 (names, key order) | **Yes** | ✅ | `plugin_names_follow_the_spec`, `json_keys_in_spec_order` |
 | P2 | Secrets, `{variable}` and required values with no default listed, never written | **Yes** | ✅ | `secrets_and_missing_values_are_listed_never_written` |
 | P3 | `--check` exits 1 on drift only, hand-written plugins included | **Yes** | ✅ | `check_finds_drift_and_only_drift`, `check_reads_hand_written_plugins` |
 | P4 | npm shim maps only the release's five targets (Windows ARM → `cargo install`) | **Yes** | ✅ | `lib/platform.js` |
-| M11 · npm · M13–M15 | crates.io · npm · tag + GH Release · MCP Registry | **Yes** | ⏳ | **0.9.0** on all four |
+| M11 · npm · M13–M15 | crates.io · npm · tag + GH Release · MCP Registry | **Yes** | ✅ | **0.9.0** on all four |
+
+## v0.9.1 — plugins you can install as-is
+
+**Lesson:** a plugin is only as good as the command it writes: it must start the package the registry lists, carry no credential, and hand the user's values to the server.
+
+| # | Surface | Required? | v0.9.1 | Notes |
+|---|---------|:---------:|:------:|-------|
+| M1 | Doc Gate (lockstep **0.9.1**, every README / guide pin) | **Yes** | ⏳ | `doc-gate.sh` in CI on the release commit |
+| M5 | `scripts/ci.sh` | **Yes** | ⏳ | CI on the release commit |
+| P5 | `--check` sees what runs before the package; the pin is the spec's own | **Yes** | ✅ | `check_sees_what_runs_before_the_package`, `check_pin_is_the_package_specs_own` |
+| P6 | Commands that start another package refused; a positional flag is a flag | **Yes** | ✅ | `npx_flags_that_start_another_package_are_refused`, `a_positional_flag_is_a_flag_not_a_package` |
+| P7 | Credentials held back by name or shape (env, arguments, headers, URLs), never printed | **Yes** | ✅ | `credentials_by_name_and_shape_never_settings`, `a_credential_in_an_argument_is_never_written`, `a_refused_url_never_prints_its_credential` |
+| P8 | Docker passes on what the user must set, once; never removes an image's value | **Yes** | ✅ | `docker_never_removes_the_images_own_value`, `docker_passes_on_a_required_runtime_env_once` |
+| M11 · npm · M13–M15 | crates.io · npm · tag + GH Release · MCP Registry | **Yes** | ⏳ | **0.9.1** on all four |
 
 ---
 

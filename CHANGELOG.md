@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-01 — plugins you can install as-is
+
+**Lesson:** a plugin is only as good as the command it writes: it must start the package the registry lists, carry no credential, and hand the user's values to the server. Independent reviews of 0.9.0's `mcp-better plugin`, each run over tens of thousands of live registry entries, found where it didn't (#34, #35).
+
+### Fixed
+
+- **`--check` sees swapped packages:** anything run before the package that differs from the registry's entry is drift (`uvx other-pkg demo`, `uvx --from other`, a second image, `--entrypoint sh`); the pin is read from the package spec alone, so an `@latest` elsewhere can't hide a stale one. A PyPI package with extras and an image pinned by tag and digest are read correctly.
+- **Commands that start another package are refused** with the reason: a positional runtime argument that isn't a flag, `uvx --from`, `npx -p/--package/-c`. A positional flag such as `-y` stays a flag, written once.
+- **Names no longer collide on generic segments:** `com.notion/mcp` → `notion-mcp`, skipping generic namespace labels (`com.example.mcp/mcp` → `example-mcp`). Entries sharing a name in the sample fall from 13,389 to 9,937.
+- **Credentials held back** (Agent Plugins §9.2, §7.2.1): what looks like one by its name (`DEMO_API_KEY`, `DB_PASS`, `--token`) or its shape (`Bearer …`, `ghp_…`, a JWT, `postgres://user:pw@…`, `?token=`) is listed by name, never written, in env, arguments, headers and remote URLs, flagged secret or not. File paths, plain URLs and settings about one (`DEMO_TOKEN_TTL`) are written. It's a pattern check: keep credentials out of the registry entry. A refused URL is shown as its host only.
+- **Docker gets the user's values:** each variable the user must set (required, secret or a credential) is passed on with `-e NAME`, once, whether listed as an env var or a runtime `-e NAME=…`. An optional plain one is listed with how to add it, since `-e NAME` with nothing set removes the image's own value.
+- **§7.2.1 URLs and headers:** loopback is exactly `localhost`, `127.x.x.x` or `[::1]`; user information, fragments, invalid or case-duplicate header names and control characters are refused. Boolean flags are the flag alone when true and absent when false. An optional env default is no longer written; an argument's still is. The registry name is percent-encoded in the fetch URL.
+
 ## [0.9.0] — 2026-11-28 — a plugin from the registry
 
 **Lesson:** A plugin is packaging: `mcp-better plugin` turns an MCP Registry entry into an Agent Plugins folder, and `--check` says when the registry has moved on.
