@@ -129,6 +129,8 @@ fn arguments_keep_their_place() {
             "--quiet",
             "true",
             "@example/demo@1.2.0",
+            "--port",
+            "8080",
             "--host",
             "127.0.0.1",
             "serve"
@@ -656,5 +658,167 @@ fn check_never_says_no_drift_for_what_it_cannot_read() {
     assert!(
         r.drift.iter().any(|d| d.contains("--package=other-pkg")),
         "{r:?}"
+    );
+}
+
+// ---- #34 Fable review fixes (2026-12-01) ----
+
+#[test]
+fn check_sees_what_runs_before_the_package() {
+    let pypi = server(
+        json!({ "packages": [{ "registryType": "pypi", "identifier": "demo-body", "version": "1.6.3",
+        "transport": { "type": "stdio" } }] }),
+    );
+    let p = generate(&pypi, None, Pin::Exact).unwrap();
+    for swapped in [
+        json!(["other-pkg", "demo-body==1.6.3"]),
+        json!(["--from", "other-pkg", "demo-body==1.6.3"]),
+    ] {
+        let mut m = p.mcp.clone();
+        m["mcpServers"]["demo-server"]["args"] = swapped.clone();
+        let r = check(&pypi, &p.manifest, &m).unwrap();
+        assert!(
+            r.drift.iter().any(|d| d.contains("other-pkg")),
+            "{swapped}: {r:?}"
+        );
+    }
+
+    let oci = server(
+        json!({ "packages": [{ "registryType": "oci", "identifier": "docker.io/example/demo",
+        "version": "1.0.0", "transport": { "type": "stdio" } }] }),
+    );
+    let p = generate(&oci, None, Pin::Exact).unwrap();
+    for swapped in [
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "someone-else/other:1.0.0",
+            "docker.io/example/demo:1.0.0"
+        ]),
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "--entrypoint",
+            "sh",
+            "-v",
+            "/:/host",
+            "docker.io/example/demo:1.0.0"
+        ]),
+    ] {
+        let mut m = p.mcp.clone();
+        m["mcpServers"]["demo-server"]["args"] = swapped.clone();
+        assert!(
+            !check(&oci, &p.manifest, &m).unwrap().drift.is_empty(),
+            "{swapped}"
+        );
+    }
+    // A user's own `-e NAME=value` doesn't change which image starts: no drift.
+    let mut m = p.mcp.clone();
+    m["mcpServers"]["demo-server"]["args"] = json!([
+        "run",
+        "-i",
+        "--rm",
+        "-e",
+        "DEMO_TOKEN=made-up",
+        "docker.io/example/demo:1.0.0"
+    ]);
+    assert!(check(&oci, &p.manifest, &m).unwrap().drift.is_empty());
+}
+
+#[test]
+fn check_pin_is_the_package_specs_own() {
+    // `@latest` on another argument doesn't make a stale exact pin current.
+    let s = server(json!({ "packages": [npm(json!({}))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    let mut m = p.mcp.clone();
+    m["mcpServers"]["demo-server"]["args"] =
+        json!(["-y", "@example/demo@1.0.0", "--profile=x@latest"]);
+    let r = check(&s, &p.manifest, &m).unwrap();
+    assert!(
+        r.drift.iter().any(|d| d.contains("registry now 1.2.0")),
+        "{r:?}"
+    );
+
+    // A PyPI identifier with extras is still compared, never skipped.
+    let pypi = |v: &str| {
+        server(
+            json!({ "packages": [{ "registryType": "pypi", "identifier": "demo-body[mcp]",
+            "version": v, "transport": { "type": "stdio" } }] }),
+        )
+    };
+    let p = generate(&pypi("1.0.0"), None, Pin::Exact).unwrap();
+    assert!(check(&pypi("1.0.0"), &p.manifest, &p.mcp)
+        .unwrap()
+        .drift
+        .is_empty());
+    assert_eq!(
+        check(&pypi("2.0.0"), &p.manifest, &p.mcp)
+            .unwrap()
+            .drift
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_positional_flag_is_a_flag_not_a_package() {
+    // A positional runtime `-y` is npx's own flag: written once, never refused.
+    let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+        { "type": "positional", "value": "-y" }
+    ] }))] }));
+    assert_eq!(
+        entry(&generate(&s, None, Pin::Exact).unwrap())["args"],
+        json!(["-y", "@example/demo@1.2.0"])
+    );
+    // Any other positional flag is kept in its place.
+    let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+        { "type": "positional", "value": "--quiet" }
+    ] }))] }));
+    assert_eq!(
+        entry(&generate(&s, None, Pin::Exact).unwrap())["args"],
+        json!(["-y", "--quiet", "@example/demo@1.2.0"])
+    );
+}
+
+#[test]
+fn npx_flags_that_start_another_package_are_refused() {
+    for (flag, value) in [
+        ("-p", "@example/cli"),
+        ("--package", "@example/cli"),
+        ("-c", "demo"),
+    ] {
+        let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+            { "type": "named", "name": flag, "value": value }
+        ] }))] }));
+        let e = generate(&s, None, Pin::Exact).unwrap_err();
+        assert!(e.contains(&format!("uses `{flag}`")), "{e}");
+    }
+    let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+        { "type": "positional", "value": "--package=@example/cli" }
+    ] }))] }));
+    assert!(generate(&s, None, Pin::Exact).is_err());
+
+    // A named `-y` carrying a value: both go, so nothing is left to start `@latest`.
+    let s = server(json!({ "packages": [npm(json!({ "runtimeArguments": [
+        { "type": "named", "name": "-y", "value": "yes" }
+    ] }))] }));
+    assert_eq!(
+        entry(&generate(&s, None, Pin::Latest).unwrap())["args"],
+        json!(["-y", "@example/demo@latest"])
+    );
+}
+
+#[test]
+fn a_generic_namespace_label_is_skipped_for_the_publisher() {
+    assert_eq!(plugin_name("com.example.mcp/mcp").unwrap(), "example-mcp");
+    assert_eq!(
+        plugin_name("com.example.mcp/server").unwrap(),
+        "example-server"
+    );
+    assert_ne!(
+        plugin_name("com.example-a.mcp/mcp").unwrap(),
+        plugin_name("com.example-b.mcp/mcp").unwrap()
     );
 }
