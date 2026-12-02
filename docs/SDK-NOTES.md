@@ -135,7 +135,18 @@ We claim **everything in v0.8.0**, plus:
 
 The server's MCP surface is unchanged from v0.8.0: same tools, resources and Skills.
 
-We do **not** claim on v0.4.3 / v0.5.0 / v0.6.0 / v0.7.0 / v0.8.0 / v0.9.0:
+### v0.9.1 — plugins you can install as-is
+
+We claim **everything in v0.9.0**, plus:
+
+- `--check` reports as drift anything run before the package that differs from the registry's entry, and a command other than npx, uvx, docker or dnx; it reads the pin from the package spec alone
+- An entry whose runner would start another package (a positional runtime argument, `uvx --from`, `npx -p/--package/-c`) is refused with the reason
+- What looks like a credential, by name or shape, is held back and listed in env, arguments and headers, and a remote whose URL carries one is refused (a pattern check, not every shape)
+- A Docker plugin passes on with `-e NAME` each variable the user must set, and only those, so an image's own value for an optional plain variable stays
+
+The server's MCP surface is unchanged from v0.8.0.
+
+We do **not** claim on v0.4.3 / v0.5.0 / v0.6.0 / v0.7.0 / v0.8.0 / v0.9.0 / v0.9.1:
 
 - Production remote HTTP (auth, TLS, open bind)  
 - Registry package transport other than **stdio** (HTTP is opt-in in-binary, not a second Registry package)  

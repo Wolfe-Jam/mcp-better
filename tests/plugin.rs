@@ -1177,3 +1177,44 @@ fn docker_passes_on_an_optional_credential_by_name() {
         ])
     );
 }
+
+// ---- #36 review (2026-12-01) ----
+
+#[test]
+fn a_bare_credential_variable_is_listed_and_passed_on() {
+    let vars = json!([{ "name": "GITHUB_TOKEN" }, { "name": "DEMO_LEVEL" }]);
+    // npx: listed, so the user knows to set it.
+    let s = server(json!({ "packages": [npm(json!({ "environmentVariables": vars.clone() }))] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        p.optional,
+        vec!["env GITHUB_TOKEN (a credential: set it in your client)"]
+    );
+    // docker: passed on, as the same variable given as a runtime `-e` is.
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" }, "environmentVariables": vars }] }));
+    let p = generate(&s, None, Pin::Exact).unwrap();
+    assert_eq!(
+        entry(&p)["args"],
+        json!([
+            "run",
+            "-i",
+            "--rm",
+            "-e",
+            "GITHUB_TOKEN",
+            "docker.io/example/demo:1.0.0"
+        ])
+    );
+}
+
+#[test]
+fn a_refused_positional_never_prints_a_credential() {
+    let s = server(json!({ "packages": [{ "registryType": "oci",
+        "identifier": "docker.io/example/demo", "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "runtimeArguments": [{ "type": "positional", "value": "DEMO_API_KEY=ghp_madeup000000000000" }] }] }));
+    let e = generate(&s, None, Pin::Exact).unwrap_err();
+    assert!(e.contains("<a credential>"), "{e}");
+    assert!(!e.contains("madeup"), "{e}");
+}

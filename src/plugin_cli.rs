@@ -56,7 +56,7 @@ pub fn help() -> String {
            --force          replace existing files\n\n\
          Env:\n\
            MCP_REGISTRY_URL  default {DEFAULT_REGISTRY}\n\n\
-         Exit: 0 ok · 1 drift · 2 usage · 3 fetch, read or write failed\n",
+         Exit: 0 ok · 1 drift · 2 usage · 3 fetch, read or write failed, nothing to start, or nothing to check\n",
         env!("CARGO_PKG_VERSION")
     )
 }

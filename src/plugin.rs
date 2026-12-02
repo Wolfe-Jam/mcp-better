@@ -325,13 +325,18 @@ fn env_of(
             }
             Input::Optional(w) if docker => optional.push(format!("{w}{docker_hint}")),
             Input::Optional(w) => optional.push(w),
-            Input::Absent if docker => {
+            Input::Absent => {
                 let what = str_of(e, "description")
                     .map(|d| format!("env {name}: {d}"))
                     .unwrap_or_else(|| format!("env {name}"));
-                optional.push(format!("{what}{docker_hint}"));
+                if secret {
+                    // A credential by its name: only the user can set it.
+                    optional.push(format!("{what} (a credential: set it in your client)"));
+                    users.push(name.to_string());
+                } else if docker {
+                    optional.push(format!("{what}{docker_hint}"));
+                }
             }
-            Input::Absent => {}
         }
     }
     (out, users)
@@ -581,7 +586,12 @@ fn stdio_entry(
         {
             return Err(format!(
                 "{rt} {id}: runtimeArguments has a positional `{}`, which {runner} would start in place of the package",
-                fixed.unwrap_or("<value>")
+                // Never print a credential, even in a refusal.
+                match fixed {
+                    Some(v) if credential_arg(None, v) => "<a credential>",
+                    Some(v) => v,
+                    None => "<value>",
+                }
             ));
         }
         if let Some(f) = flag.filter(|f| takes_over(f, via)) {

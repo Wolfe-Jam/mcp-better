@@ -58,6 +58,7 @@ NONE  →  GOOD  →  BETTER  →  BEST
 | **v0.7** | Same era + **tools say what they do** — annotations · strict command line · `confirm_echo` asks only clients that declared elicitation |
 | **v0.8** | Same era + **confirmations that hold** — `requestState` expires · changed round-2 message refused · strict skill frontmatter · single-file skills by design |
 | **v0.9** | Same era + **a plugin from the registry** — `mcp-better plugin` writes an Agent Plugins folder from a registry entry · `--check` finds drift |
+| **v0.9.1** | Same era + **plugins you can install as-is** — `--check` sees what runs before the package · credentials held back · Docker passes on what you must set |
 | Later | More road / louder proof inside 7/28 — never a new “protocol era” by semver alone |
 
 Also: official **`rmcp` 3.10** · Registry `server.json` · **no** `project.faf` required on `main`.
